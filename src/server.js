@@ -10,6 +10,7 @@ import {auth,management,permissions,issueToken} from './security.js';
 import {coords} from './geo.js';
 import {classifyAttendance} from './attendance-policy.js';
 import {searchPlaces} from './places.js';
+import {reportRange,attendanceRows,attendanceWorkbook} from './attendance-report.js';
 
 const app=express();
 // Render proxies HTTPS to the application; required for accurate IP rate limiting.
@@ -24,33 +25,66 @@ const rid=()=>crypto.randomUUID();
 const str=(value,max=300)=>String(value??'').trim().slice(0,max);
 const dateOnly=(v)=>/^\d{4}-\d{2}-\d{2}$/.test(String(v||''))?String(v):null;
 const uuid=v=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v||''));
-const publicUser=(u)=>{const {password_hash,...rest}=u;return rest;};
+const publicUser=(u)=>{const {password_hash,emergency_contact_name,emergency_contact_phone,...rest}=u;return rest;};
 const route=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const api='/api/v1';
 const respond=(res,code,data)=>res.status(code).json(data);
 async function audit(actor,action,entity,entityId,details={}){await query('INSERT INTO audit_logs(id,actor_id,action,entity,entity_id,details) VALUES($1,$2,$3,$4,$5,$6)',[rid(),actor,action,entity,entityId,JSON.stringify(details)]);}
 const registerFields=(body)=>({
- employee_code:str(body.employee_code,40).toUpperCase(), full_name:str(body.full_name,120), email:str(body.email,200).toLowerCase(),
+ full_name:str(body.full_name,120), email:str(body.email,200).toLowerCase(),
  phone:str(body.phone,30), gender:str(body.gender,30), date_of_birth:dateOnly(body.date_of_birth),
- address:str(body.address,500), emergency_contact_name:str(body.emergency_contact_name,120), emergency_contact_phone:str(body.emergency_contact_phone,30),
+ address:str(body.address,500), 
  department:str(body.department,100),designation:str(body.designation,100),employment_type:str(body.employment_type||'FULL_TIME',30), joining_date:dateOnly(body.joining_date)
 });
 function validateRegister(b){
- if(!b.employee_code||!b.full_name||!b.email.includes('@')||!b.phone||!b.address||!b.emergency_contact_name||!b.emergency_contact_phone||!b.department||!b.designation||!b.joining_date)return 'Fill employee code, name, email, phone, address, emergency contact, department, designation and joining date';
+ if(!b.full_name||!b.email.includes('@')||!b.phone||!b.address||!b.department||!b.designation||!b.joining_date)return 'Fill name, email, phone, address, department, designation and joining date';
  return null;
 }
 async function insertUser(body,role='EMPLOYEE',status='PENDING'){
  const b=registerFields(body); const message=validateRegister(b);
  if(message){const e=new Error(message);e.status=400;throw e;}
+ const masters=await query(`SELECT
+   EXISTS(SELECT 1 FROM departments WHERE lower(name)=lower($1) AND active=true) department_ok,
+   EXISTS(SELECT 1 FROM designations WHERE lower(name)=lower($2) AND active=true) designation_ok`,[b.department,b.designation]);
+ if(!masters.rows[0].department_ok||!masters.rows[0].designation_ok){const e=new Error('Select a valid department and designation from the lists');e.status=400;throw e;}
  const password=String(body.password||''); if(password.length<10){const e=new Error('Password must be at least 10 characters');e.status=400;throw e;}
  const id=rid();const hash=await bcrypt.hash(password,12);
- const {rows}=await query(`INSERT INTO users(id,employee_code,full_name,email,phone,gender,date_of_birth,address,emergency_contact_name,emergency_contact_phone,department,designation,employment_type,joining_date,role,status,password_hash)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,[id,b.employee_code,b.full_name,b.email,b.phone,b.gender,b.date_of_birth,b.address,b.emergency_contact_name,b.emergency_contact_phone,b.department,b.designation,b.employment_type,b.joining_date,role,status,hash]);
+ const codeRow=await query("SELECT 'TV-' || LPAD(nextval('employee_code_seq')::text,6,'0') AS code");
+ const employeeCode=codeRow.rows[0].code;
+ const {rows}=await query(`INSERT INTO users(id,employee_code,full_name,email,phone,gender,date_of_birth,address,department,designation,employment_type,joining_date,role,status,password_hash)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,[id,employeeCode,b.full_name,b.email,b.phone,b.gender,b.date_of_birth,b.address,b.department,b.designation,b.employment_type,b.joining_date,role,status,hash]);
  return publicUser(rows[0]);
 }
-app.get('/',(_req,res)=>res.json({service:'Thetavega Site Visit API',version:'1.6.0'}));
+app.get('/',(_req,res)=>res.json({service:'Thetavega Site Visit API',version:'1.7.0'}));
 app.get(`${api}/health`,(_req,res)=>res.json({ok:true,service:'thetavega-site-visit'}));
 app.get(`${api}/health/db`,route(async(_req,res)=>{await query('SELECT 1');res.json({ok:true,database:'connected'});}));
+app.get(`${api}/lookups/people`,route(async(_req,res)=>{
+ const [d,g]=await Promise.all([
+  query('SELECT name FROM departments WHERE active=true ORDER BY name'),
+  query('SELECT name FROM designations WHERE active=true ORDER BY name')
+ ]);
+ res.set('Cache-Control','public, max-age=300');
+ res.json({departments:d.rows.map(r=>r.name),designations:g.rows.map(r=>r.name)});
+}));
+// Short-lived one-use download token, not the employee's session JWT in a URL.
+const downloadLimiter=rateLimit({windowMs:60*1000,limit:25,standardHeaders:'draft-7',legacyHeaders:false});
+app.get(`${api}/reports/attendance/download`,downloadLimiter,route(async(req,res)=>{
+ const ticket=str(req.query.ticket,160);
+ if(!/^[a-f0-9]{64}$/.test(ticket))return respond(res,401,{error:'Download ticket is invalid'});
+ const tokenHash=crypto.createHash('sha256').update(ticket).digest('hex');
+ const {rows}=await query(`UPDATE report_download_tickets SET used_at=now()
+   WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now()
+   RETURNING requested_by,from_date::text AS from_date,to_date::text AS to_date,employee_id`,[tokenHash]);
+ if(!rows.length)return respond(res,401,{error:'Download link expired or already used. Request a new link.'});
+ const r=rows[0],range=reportRange(r.from_date,r.to_date,r.employee_id);
+ const records=await attendanceRows(query,range);
+ const workbook=await attendanceWorkbook(records,range);
+ await audit(r.requested_by,'EXPORT_ATTENDANCE','report_download_tickets',tokenHash,{from:range.from,to:range.to,records:records.length});
+ res.set({'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+   'Content-Disposition':`attachment; filename="THETAVEGA_Attendance_${range.from}_to_${range.to}.xlsx"`,
+   'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'});
+ res.end(Buffer.from(workbook));
+}));
 const authLimiter=rateLimit({windowMs:15*60*1000,limit:20,standardHeaders:'draft-7',legacyHeaders:false});
 const registerLimiter=rateLimit({windowMs:60*60*1000,limit:10,standardHeaders:'draft-7',legacyHeaders:false});
 app.post(`${api}/auth/register`,registerLimiter,route(async(req,res)=>respond(res,201,{message:'Registration submitted. Management approval required before login.',user:await insertUser(req.body)})));
@@ -68,9 +102,8 @@ app.use(api,auth,route(async(req,res,next)=>{
  req.user=rows[0];next();
 }));
 app.get(`${api}/auth/me`,(req,res)=>res.json({user:publicUser(req.user)}));
-app.get(`${api}/sites`,route(async(req,res)=>{
- const sql=managementRoles.includes(req.user.role)?'SELECT * FROM sites WHERE active=true ORDER BY name':'SELECT s.* FROM sites s INNER JOIN employee_sites es ON es.site_id=s.id WHERE s.active=true AND es.user_id=$1 ORDER BY s.name';
- const {rows}=await query(sql,managementRoles.includes(req.user.role)?[]:[req.user.id]);res.json({items:rows});
+app.get(`${api}/sites`,route(async(_req,res)=>{
+ const {rows}=await query('SELECT * FROM sites WHERE active=true ORDER BY name');res.json({items:rows});
 }));
 app.get(`${api}/projects`,route(async(req,res)=>{
  const privileged=managementRoles.includes(req.user.role);
@@ -100,8 +133,8 @@ app.post(`${api}/me/attendance/check-in`,route(async(req,res)=>{
  const g=coords(req.body);if(!g)return respond(res,400,{error:'Valid GPS coordinates with accuracy <= 200m are required'});
  let site=null;
  if(siteId){
-  const {rows}=await query(`SELECT s.* FROM sites s INNER JOIN employee_sites es ON es.site_id=s.id AND es.user_id=$2 WHERE s.id=$1 AND s.active=true`,[siteId,req.user.id]);
-  site=rows[0];if(!site)return respond(res,403,{error:'Site is not assigned to your account'});
+  const {rows}=await query('SELECT * FROM sites WHERE id=$1 AND active=true',[siteId]);
+  site=rows[0];if(!site)return respond(res,404,{error:'Selected site is unavailable'});
  }
  const {meters,locationType,reviewStatus}=classifyAttendance(site,g);
  const note=str(req.body.location_note,300);
@@ -123,11 +156,30 @@ app.post(`${api}/me/attendance/check-out`,route(async(req,res)=>{
 app.use(`${api}/management`,management);
 app.get(`${api}/management/dashboard`,route(async(req,res)=>{
  const [users,sites,tasks,attendance]=await Promise.all([
-  query("SELECT count(*)::int AS total,count(*) FILTER(WHERE status='PENDING')::int AS pending FROM users"),
+  query("SELECT count(*)::int AS total,count(*) FILTER(WHERE status='PENDING')::int AS pending,count(*) FILTER(WHERE status='ACTIVE')::int AS active FROM users"),
   query('SELECT count(*)::int AS total FROM sites WHERE active=true'),
-  query("SELECT count(*)::int AS total,count(*) FILTER(WHERE status='COMPLETED')::int AS completed FROM tasks"),
-  query("SELECT count(*)::int AS total FROM attendance WHERE work_date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
+  query("SELECT count(*)::int AS total,count(*) FILTER(WHERE status='COMPLETED')::int AS completed,count(*) FILTER(WHERE status='IN_PROGRESS')::int AS in_progress FROM tasks"),
+  query("SELECT count(*)::int AS total,count(*) FILTER(WHERE check_out_at IS NULL)::int AS checked_in,count(*) FILTER(WHERE review_status='PENDING')::int AS pending_review FROM attendance WHERE work_date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
  ]);res.json({employees:users.rows[0],sites:sites.rows[0],tasks:tasks.rows[0],attendance:attendance.rows[0]});
+}));
+app.get(`${api}/management/masters`,route(async(_req,res)=>{
+ const [d,g]=await Promise.all([query('SELECT * FROM departments ORDER BY name'),query('SELECT * FROM designations ORDER BY name')]);
+ res.json({departments:d.rows,designations:g.rows});
+}));
+app.post(`${api}/management/masters/:type`,permissions('HR','ADMIN','SUPERADMIN'),route(async(req,res)=>{
+ const table=req.params.type==='departments'?'departments':req.params.type==='designations'?'designations':null;
+ if(!table)return respond(res,400,{error:'Invalid master type'});
+ const name=str(req.body.name,80);
+ if(name.length<2||!/[a-z]/i.test(name))return respond(res,400,{error:'Enter a valid name (2-80 characters)'});
+ const {rows}=await query(`INSERT INTO ${table}(name) VALUES($1) RETURNING *`,[name]);
+ await audit(req.user.id,'CREATE_MASTER',table,rows[0].id,{name});res.status(201).json({item:rows[0]});
+}));
+app.patch(`${api}/management/masters/:type/:id`,permissions('HR','ADMIN','SUPERADMIN'),route(async(req,res)=>{
+ const table=req.params.type==='departments'?'departments':req.params.type==='designations'?'designations':null;
+ if(!table||!uuid(req.params.id)||typeof req.body.active!=='boolean')return respond(res,400,{error:'Select a valid master record and active status'});
+ const {rows}=await query(`UPDATE ${table} SET active=$1 WHERE id=$2 RETURNING *`,[req.body.active,req.params.id]);
+ if(!rows.length)return respond(res,404,{error:'Master not found'});
+ await audit(req.user.id,'UPDATE_MASTER',table,req.params.id,{active:req.body.active});res.json({item:rows[0]});
 }));
 app.get(`${api}/management/employees`,route(async(req,res)=>{
  const {rows}=await query(`SELECT id,employee_code,full_name,email,phone,department,designation,joining_date,role,status,created_at FROM users ORDER BY created_at DESC LIMIT 500`);res.json({items:rows});
@@ -181,13 +233,6 @@ app.patch(`${api}/management/sites/:id`,route(async(req,res)=>{
  await audit(req.user.id,'CHANGE_SITE_RADIUS','sites',req.params.id,{radius_m:r});
  res.json({site:rows[0]});
 }));
-app.post(`${api}/management/sites/:id/assign`,route(async(req,res)=>{
- if(!uuid(req.params.id)||!uuid(req.body.employee_id))return respond(res,400,{error:'Invalid site/employee ID'});
- const user=await query('SELECT id FROM users WHERE id=$1 AND status=$2',[req.body.employee_id,'ACTIVE']);
- if(!user.rowCount)return respond(res,404,{error:'Active employee not found'});
- const {rowCount}=await query(`INSERT INTO employee_sites(user_id,site_id,assigned_by) VALUES($1,$2,$3) ON CONFLICT(user_id,site_id) DO NOTHING`,[req.body.employee_id,req.params.id,req.user.id]);
- await audit(req.user.id,'ASSIGN_SITE','employee_sites',req.params.id,{employee_id:req.body.employee_id});res.json({ok:true,created:rowCount>0});
-}));
 app.get(`${api}/management/projects`,route(async(req,res)=>{const {rows}=await query('SELECT p.*,s.name site_name FROM projects p LEFT JOIN sites s ON s.id=p.site_id ORDER BY p.created_at DESC');res.json({items:rows});}));
 app.post(`${api}/management/projects`,route(async(req,res)=>{
  const name=str(req.body.name,150),code=str(req.body.code,40).toUpperCase(),description=str(req.body.description,800),siteId=req.body.site_id||null;
@@ -208,10 +253,6 @@ app.post(`${api}/management/projects/:id/assign`,route(async(req,res)=>{
    const employee=await client.query("SELECT id FROM users WHERE id=$1 AND status='ACTIVE'",[req.body.employee_id]);
    if(!employee.rowCount){await client.query('ROLLBACK');return respond(res,400,{error:'Employee must be active'});}
    const assigned=await client.query(`INSERT INTO project_employees(project_id,user_id,assigned_by) VALUES($1,$2,$3) ON CONFLICT(project_id,user_id) DO NOTHING`,[req.params.id,req.body.employee_id,req.user.id]);
-   // If the project has a site, ensure the employee can also see/select it for attendance.
-   if(project.rows[0].site_id){
-     await client.query(`INSERT INTO employee_sites(user_id,site_id,assigned_by) VALUES($1,$2,$3) ON CONFLICT(user_id,site_id) DO NOTHING`,[req.body.employee_id,project.rows[0].site_id,req.user.id]);
-   }
    await client.query(`INSERT INTO audit_logs(id,actor_id,action,entity,entity_id,details) VALUES($1,$2,$3,$4,$5,$6)`,[rid(),req.user.id,'ASSIGN_PROJECT','project_employees',req.params.id,JSON.stringify({employee_id:req.body.employee_id})]);
    await client.query('COMMIT');res.json({ok:true,created:assigned.rowCount>0});
  }catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}
@@ -233,6 +274,22 @@ app.post(`${api}/management/tasks`,route(async(req,res)=>{
  const id=rid(),{rows}=await query(`INSERT INTO tasks(id,title,description,assigned_to,assigned_by,site_id,project_id,priority,due_date) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,[id,title,description,assignedTo,req.user.id,siteId,projectId,priority,due]);
  await audit(req.user.id,'ASSIGN_TASK','tasks',id);res.status(201).json({task:rows[0]});
 }));
+app.get(`${api}/management/reports/attendance`,route(async(req,res)=>{
+ const range=reportRange(str(req.query.from,10),str(req.query.to,10),req.query.employee_id||null);
+ const items=await attendanceRows(query,range);
+ res.set('Cache-Control','private, no-store');res.json({items,period:{from:range.from,to:range.to},total:items.length});
+}));
+app.post(`${api}/management/reports/attendance/export-ticket`,route(async(req,res)=>{
+ const range=reportRange(str(req.body.from,10),str(req.body.to,10),req.body.employee_id||null);
+ const token=crypto.randomBytes(32).toString('hex');
+ const hash=crypto.createHash('sha256').update(token).digest('hex');
+ await query("DELETE FROM report_download_tickets WHERE expires_at < now() - interval '1 day'");
+ await query(`INSERT INTO report_download_tickets(token_hash,requested_by,from_date,to_date,employee_id,expires_at)
+ VALUES($1,$2,$3,$4,$5,now()+interval '90 seconds')`,[hash,req.user.id,range.from,range.to,range.employeeId]);
+ // Use server-rendered URL (not a hardcoded localhost) behind Render's HTTPS proxy.
+ const origin=`${req.protocol}://${req.get('host')}`;
+ res.set('Cache-Control','no-store');res.json({url:`${origin}${api}/reports/attendance/download?ticket=${token}`,expires_in_seconds:90});
+}));
 app.get(`${api}/management/attendance`,route(async(req,res)=>{const {rows}=await query(`SELECT a.*,u.full_name employee_name,u.employee_code,s.name site_name FROM attendance a JOIN users u ON u.id=a.employee_id LEFT JOIN sites s ON s.id=a.site_id ORDER BY a.check_in_at DESC LIMIT 150`);res.json({items:rows});}));
 app.patch(`${api}/management/attendance/:id/review`,route(async(req,res)=>{
  if(!uuid(req.params.id))return respond(res,400,{error:'Invalid attendance ID'});
@@ -246,7 +303,7 @@ app.patch(`${api}/management/attendance/:id/review`,route(async(req,res)=>{
 }));
 app.use((req,res)=>res.status(404).json({error:'Route not found'}));
 app.use((err,req,res,_next)=>{
- if(err.code==='23505')return respond(res,409,{error:'This employee code, email, site code, project code or attendance record already exists'});
+ if(err.code==='23505')return respond(res,409,{error:'This code, email, department, designation, or attendance record already exists'});
  if(err.code==='23503')return respond(res,400,{error:'Referenced employee, site or project not found'});
  if(err.code==='22P02')return respond(res,400,{error:'Invalid identifier supplied'});
  console.error('API error:',err.message);
