@@ -11,6 +11,7 @@ import {coords} from './geo.js';
 import {classifyAttendance} from './attendance-policy.js';
 import {searchPlaces} from './places.js';
 import {reportRange,attendanceRows,attendanceWorkbook} from './attendance-report.js';
+import {assignTaskToActiveEmployee} from './task-assignment.js';
 
 const app=express();
 // Render proxies HTTPS to the application; required for accurate IP rate limiting.
@@ -260,19 +261,33 @@ app.post(`${api}/management/projects/:id/assign`,route(async(req,res)=>{
 app.get(`${api}/management/tasks`,route(async(req,res)=>{
  const projectId=req.query.project_id;
  if(projectId && !uuid(projectId))return respond(res,400,{error:'Invalid project filter'});
- const {rows}=await query(`SELECT t.*,u.full_name employee_name,s.name site_name,p.name project_name FROM tasks t JOIN users u ON u.id=t.assigned_to LEFT JOIN sites s ON s.id=t.site_id LEFT JOIN projects p ON p.id=t.project_id WHERE ($1::uuid IS NULL OR t.project_id=$1) ORDER BY t.created_at DESC LIMIT 500`,[projectId||null]);res.json({items:rows});
+ const {rows}=await query(`SELECT t.*,u.full_name employee_name,s.name site_name,p.name project_name,manager.full_name assigned_by_name FROM tasks t JOIN users u ON u.id=t.assigned_to JOIN users manager ON manager.id=t.assigned_by LEFT JOIN sites s ON s.id=t.site_id LEFT JOIN projects p ON p.id=t.project_id WHERE ($1::uuid IS NULL OR t.project_id=$1) ORDER BY t.created_at DESC LIMIT 500`,[projectId||null]);res.json({items:rows});
 }));
+// Task assignment is direct for ANY active employee: project membership is added
+// automatically in the same transaction. Site access does not depend on teams.
 app.post(`${api}/management/tasks`,route(async(req,res)=>{
  const title=str(req.body.title,200),description=str(req.body.description,1500),assignedTo=req.body.assigned_to,projectId=req.body.project_id;
  const priority=str(req.body.priority||'MEDIUM',20).toUpperCase(),due=dateOnly(req.body.due_date);
- if(!title||!uuid(assignedTo)||!uuid(projectId)||!['LOW','MEDIUM','HIGH'].includes(priority))return respond(res,400,{error:'Project, task title and assigned employee are required'});
- const {rows:projectRows}=await query('SELECT id,site_id FROM projects WHERE id=$1 AND active=true',[projectId]);
- if(!projectRows.length)return respond(res,400,{error:'Choose an active project'});
- const project=projectRows[0],siteId=project.site_id||null;
- const member=await query(`SELECT 1 FROM project_employees pe JOIN users u ON u.id=pe.user_id WHERE pe.project_id=$1 AND pe.user_id=$2 AND u.status='ACTIVE'`,[projectId,assignedTo]);
- if(!member.rowCount)return respond(res,400,{error:'Assign the employee to this project before creating a task'});
- const id=rid(),{rows}=await query(`INSERT INTO tasks(id,title,description,assigned_to,assigned_by,site_id,project_id,priority,due_date) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,[id,title,description,assignedTo,req.user.id,siteId,projectId,priority,due]);
- await audit(req.user.id,'ASSIGN_TASK','tasks',id);res.status(201).json({task:rows[0]});
+ if(!title||!uuid(assignedTo)||!uuid(projectId)||!['LOW','MEDIUM','HIGH'].includes(priority))return respond(res,400,{error:'Select an active employee, project and task title'});
+ if(req.body.due_date && !due)return respond(res,400,{error:'Due date must be YYYY-MM-DD'});
+ const result=await assignTaskToActiveEmployee({pool,projectId,employeeId:assignedTo,managerId:req.user.id,title,description,priority,dueDate:due,newId:rid});
+ res.status(201).json(result);
+}));
+// Authorized management can open an employee's complete recent task history.
+// This does not grant task access to other employees in the mobile app.
+app.get(`${api}/management/employees/:id/tasks`,route(async(req,res)=>{
+ if(!uuid(req.params.id))return respond(res,400,{error:'Invalid employee ID'});
+ const employee=await query('SELECT id,full_name,employee_code,department,designation,status FROM users WHERE id=$1',[req.params.id]);
+ if(!employee.rowCount)return respond(res,404,{error:'Employee not found'});
+ const {rows}=await query(`SELECT t.*,p.name project_name,s.name site_name,
+    manager.full_name assigned_by_name,
+    COALESCE((SELECT json_agg(json_build_object('status',e.status,'note',e.note,'at',e.created_at,'by',actor.full_name) ORDER BY e.created_at)
+       FROM task_events e JOIN users actor ON actor.id=e.actor_id WHERE e.task_id=t.id),'[]'::json) AS events
+    FROM tasks t LEFT JOIN projects p ON p.id=t.project_id
+    LEFT JOIN sites s ON s.id=t.site_id JOIN users manager ON manager.id=t.assigned_by
+    WHERE t.assigned_to=$1 ORDER BY t.created_at DESC LIMIT 300`,[req.params.id]);
+ res.set('Cache-Control','private, no-store');
+ res.json({employee:employee.rows[0],items:rows,total:rows.length,limit:300});
 }));
 app.get(`${api}/management/reports/attendance`,route(async(req,res)=>{
  const range=reportRange(str(req.query.from,10),str(req.query.to,10),req.query.employee_id||null);
