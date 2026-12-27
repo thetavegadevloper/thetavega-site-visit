@@ -1,0 +1,256 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import {rateLimit} from 'express-rate-limit';
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import {pool,query} from './db.js';
+import {auth,management,permissions,issueToken} from './security.js';
+import {coords} from './geo.js';
+import {classifyAttendance} from './attendance-policy.js';
+import {searchPlaces} from './places.js';
+
+const app=express();
+// Render proxies HTTPS to the application; required for accurate IP rate limiting.
+app.set('trust proxy',1);
+const port=Number(process.env.PORT||5001);
+const allowedOrigins=(process.env.CORS_ORIGIN||'').split(',').map(x=>x.trim()).filter(Boolean);
+app.use(helmet());
+app.use(cors(allowedOrigins.length?{origin:allowedOrigins}:{}));
+app.use(express.json({limit:'250kb'}));
+const managementRoles=['MANAGER','ADMIN','HR','SUPERADMIN'];
+const rid=()=>crypto.randomUUID();
+const str=(value,max=300)=>String(value??'').trim().slice(0,max);
+const dateOnly=(v)=>/^\d{4}-\d{2}-\d{2}$/.test(String(v||''))?String(v):null;
+const uuid=v=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v||''));
+const publicUser=(u)=>{const {password_hash,...rest}=u;return rest;};
+const route=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
+const api='/api/v1';
+const respond=(res,code,data)=>res.status(code).json(data);
+async function audit(actor,action,entity,entityId,details={}){await query('INSERT INTO audit_logs(id,actor_id,action,entity,entity_id,details) VALUES($1,$2,$3,$4,$5,$6)',[rid(),actor,action,entity,entityId,JSON.stringify(details)]);}
+const registerFields=(body)=>({
+ employee_code:str(body.employee_code,40).toUpperCase(), full_name:str(body.full_name,120), email:str(body.email,200).toLowerCase(),
+ phone:str(body.phone,30), gender:str(body.gender,30), date_of_birth:dateOnly(body.date_of_birth),
+ address:str(body.address,500), emergency_contact_name:str(body.emergency_contact_name,120), emergency_contact_phone:str(body.emergency_contact_phone,30),
+ department:str(body.department,100),designation:str(body.designation,100),employment_type:str(body.employment_type||'FULL_TIME',30), joining_date:dateOnly(body.joining_date)
+});
+function validateRegister(b){
+ if(!b.employee_code||!b.full_name||!b.email.includes('@')||!b.phone||!b.address||!b.emergency_contact_name||!b.emergency_contact_phone||!b.department||!b.designation||!b.joining_date)return 'Fill employee code, name, email, phone, address, emergency contact, department, designation and joining date';
+ return null;
+}
+async function insertUser(body,role='EMPLOYEE',status='PENDING'){
+ const b=registerFields(body); const message=validateRegister(b);
+ if(message){const e=new Error(message);e.status=400;throw e;}
+ const password=String(body.password||''); if(password.length<10){const e=new Error('Password must be at least 10 characters');e.status=400;throw e;}
+ const id=rid();const hash=await bcrypt.hash(password,12);
+ const {rows}=await query(`INSERT INTO users(id,employee_code,full_name,email,phone,gender,date_of_birth,address,emergency_contact_name,emergency_contact_phone,department,designation,employment_type,joining_date,role,status,password_hash)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,[id,b.employee_code,b.full_name,b.email,b.phone,b.gender,b.date_of_birth,b.address,b.emergency_contact_name,b.emergency_contact_phone,b.department,b.designation,b.employment_type,b.joining_date,role,status,hash]);
+ return publicUser(rows[0]);
+}
+app.get('/',(_req,res)=>res.json({service:'Thetavega Site Visit API',version:'1.6.0'}));
+app.get(`${api}/health`,(_req,res)=>res.json({ok:true,service:'thetavega-site-visit'}));
+app.get(`${api}/health/db`,route(async(_req,res)=>{await query('SELECT 1');res.json({ok:true,database:'connected'});}));
+const authLimiter=rateLimit({windowMs:15*60*1000,limit:20,standardHeaders:'draft-7',legacyHeaders:false});
+const registerLimiter=rateLimit({windowMs:60*60*1000,limit:10,standardHeaders:'draft-7',legacyHeaders:false});
+app.post(`${api}/auth/register`,registerLimiter,route(async(req,res)=>respond(res,201,{message:'Registration submitted. Management approval required before login.',user:await insertUser(req.body)})));
+app.post(`${api}/auth/login`,authLimiter,route(async(req,res)=>{
+ const email=str(req.body.email,200).toLowerCase();const password=String(req.body.password||'');
+ const {rows}=await query('SELECT * FROM users WHERE email=$1',[email]);
+ const user=rows[0];if(!user || !(await bcrypt.compare(password,user.password_hash)))return respond(res,401,{error:'Incorrect email or password'});
+ if(user.status!=='ACTIVE')return respond(res,403,{error:user.status==='PENDING'?'Account pending management approval':'Account disabled'});
+ res.json({token:issueToken(user),user:publicUser(user)});
+}));
+// Each request checks the active database role, so old tokens cannot retain revoked access.
+app.use(api,auth,route(async(req,res,next)=>{
+ const {rows}=await query('SELECT * FROM users WHERE id=$1',[req.jwt.sub]);
+ if(!rows[0]||rows[0].status!=='ACTIVE')return respond(res,401,{error:'Account inactive'});
+ req.user=rows[0];next();
+}));
+app.get(`${api}/auth/me`,(req,res)=>res.json({user:publicUser(req.user)}));
+app.get(`${api}/sites`,route(async(req,res)=>{
+ const sql=managementRoles.includes(req.user.role)?'SELECT * FROM sites WHERE active=true ORDER BY name':'SELECT s.* FROM sites s INNER JOIN employee_sites es ON es.site_id=s.id WHERE s.active=true AND es.user_id=$1 ORDER BY s.name';
+ const {rows}=await query(sql,managementRoles.includes(req.user.role)?[]:[req.user.id]);res.json({items:rows});
+}));
+app.get(`${api}/projects`,route(async(req,res)=>{
+ const privileged=managementRoles.includes(req.user.role);
+ const sql=privileged ? `SELECT p.*,s.name site_name FROM projects p LEFT JOIN sites s ON s.id=p.site_id WHERE p.active=true ORDER BY p.name`
+ : `SELECT p.*,s.name site_name FROM projects p LEFT JOIN sites s ON s.id=p.site_id WHERE p.active=true AND (EXISTS (SELECT 1 FROM project_employees pe WHERE pe.user_id=$1 AND pe.project_id=p.id) OR EXISTS (SELECT 1 FROM tasks t WHERE t.assigned_to=$1 AND t.project_id=p.id)) ORDER BY p.name`;
+ const {rows}=await query(sql,privileged?[]:[req.user.id]);res.json({items:rows});
+}));
+app.get(`${api}/me/tasks`,route(async(req,res)=>{
+ const projectId=req.query.project_id;
+ if(projectId && !uuid(projectId))return respond(res,400,{error:'Invalid project filter'});
+ const {rows}=await query(`SELECT t.*,s.name site_name,p.name project_name,u.full_name assigned_by_name FROM tasks t LEFT JOIN sites s ON s.id=t.site_id LEFT JOIN projects p ON p.id=t.project_id JOIN users u ON u.id=t.assigned_by WHERE t.assigned_to=$1 AND ($2::uuid IS NULL OR t.project_id=$2) ORDER BY t.created_at DESC`,[req.user.id,projectId||null]);res.json({items:rows});
+}));
+app.patch(`${api}/me/tasks/:id`,route(async(req,res)=>{
+ const status=str(req.body.status,20).toUpperCase(),note=str(req.body.note,1000);
+ if(!['PENDING','IN_PROGRESS','COMPLETED'].includes(status))return respond(res,400,{error:'Invalid status'});
+ const {rows}=await query('UPDATE tasks SET status=$1, progress_note=$2,updated_at=now() WHERE id=$3 AND assigned_to=$4 RETURNING *',[status,note,req.params.id,req.user.id]);
+ if(!rows.length)return respond(res,404,{error:'Assigned task not found'});
+ await query('INSERT INTO task_events(id,task_id,actor_id,status,note) VALUES($1,$2,$3,$4,$5)',[rid(),rows[0].id,req.user.id,status,note]);
+ res.json({task:rows[0]});
+}));
+app.get(`${api}/me/attendance`,route(async(req,res)=>{const {rows}=await query('SELECT a.*,s.name site_name FROM attendance a LEFT JOIN sites s ON s.id=a.site_id WHERE a.employee_id=$1 ORDER BY a.check_in_at DESC LIMIT 60',[req.user.id]);res.json({items:rows});}));
+// A foreground GPS reading is recorded at check-in even when the employee is off-site.
+// Outside-geofence and remote attendance are PENDING manager review, not payroll-approved.
+app.post(`${api}/me/attendance/check-in`,route(async(req,res)=>{
+ const siteId=req.body.site_id||null;
+ if(siteId&&!uuid(siteId))return respond(res,400,{error:'Invalid selected site'});
+ const g=coords(req.body);if(!g)return respond(res,400,{error:'Valid GPS coordinates with accuracy <= 200m are required'});
+ let site=null;
+ if(siteId){
+  const {rows}=await query(`SELECT s.* FROM sites s INNER JOIN employee_sites es ON es.site_id=s.id AND es.user_id=$2 WHERE s.id=$1 AND s.active=true`,[siteId,req.user.id]);
+  site=rows[0];if(!site)return respond(res,403,{error:'Site is not assigned to your account'});
+ }
+ const {meters,locationType,reviewStatus}=classifyAttendance(site,g);
+ const note=str(req.body.location_note,300);
+ if(reviewStatus==='PENDING'&&note.length<3)return respond(res,400,{error:'Enter a reason (at least 3 characters) for remote or outside-site attendance'});
+ const id=rid();
+ const {rows}=await query(`INSERT INTO attendance(id,employee_id,site_id,work_date,check_in_at,check_in_lat,check_in_lon,check_in_accuracy_m,location_type,distance_m,allowed_radius_m,location_note,review_status)
+ VALUES($1,$2,$3,(now() AT TIME ZONE 'Asia/Kolkata')::date,now(),$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+ [id,req.user.id,siteId,g.lat,g.lon,g.accuracy,locationType,meters,site?.radius_m??null,note,reviewStatus]);
+ await audit(req.user.id,'CHECK_IN','attendance',id,{site_id:siteId,location_type:locationType,review_status:reviewStatus,accuracy_m:g.accuracy});
+ res.status(201).json({attendance:rows[0]});
+}));
+app.post(`${api}/me/attendance/check-out`,route(async(req,res)=>{
+ const g=coords(req.body);if(!g)return respond(res,400,{error:'Valid GPS coordinates with accuracy <= 200m are required'});
+ const {rows}=await query(`UPDATE attendance SET check_out_at=now(),check_out_lat=$2,check_out_lon=$3,check_out_accuracy_m=$4,status='COMPLETED'
+ WHERE id=(SELECT id FROM attendance WHERE employee_id=$1 AND check_out_at IS NULL ORDER BY check_in_at DESC LIMIT 1) RETURNING *`,[req.user.id,g.lat,g.lon,g.accuracy]);
+ if(!rows.length)return respond(res,409,{error:'No active check-in found'});
+ await audit(req.user.id,'CHECK_OUT','attendance',rows[0].id);res.json({attendance:rows[0]});
+}));
+app.use(`${api}/management`,management);
+app.get(`${api}/management/dashboard`,route(async(req,res)=>{
+ const [users,sites,tasks,attendance]=await Promise.all([
+  query("SELECT count(*)::int AS total,count(*) FILTER(WHERE status='PENDING')::int AS pending FROM users"),
+  query('SELECT count(*)::int AS total FROM sites WHERE active=true'),
+  query("SELECT count(*)::int AS total,count(*) FILTER(WHERE status='COMPLETED')::int AS completed FROM tasks"),
+  query("SELECT count(*)::int AS total FROM attendance WHERE work_date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
+ ]);res.json({employees:users.rows[0],sites:sites.rows[0],tasks:tasks.rows[0],attendance:attendance.rows[0]});
+}));
+app.get(`${api}/management/employees`,route(async(req,res)=>{
+ const {rows}=await query(`SELECT id,employee_code,full_name,email,phone,department,designation,joining_date,role,status,created_at FROM users ORDER BY created_at DESC LIMIT 500`);res.json({items:rows});
+}));
+app.post(`${api}/management/employees`,route(async(req,res)=>{
+ const user=await insertUser(req.body,'EMPLOYEE','ACTIVE');await audit(req.user.id,'CREATE_EMPLOYEE','users',user.id);res.status(201).json({user});
+}));
+app.patch(`${api}/management/employees/:id/status`,permissions('ADMIN','HR','SUPERADMIN'),route(async(req,res)=>{
+ const status=str(req.body.status,20).toUpperCase();if(!['ACTIVE','DISABLED'].includes(status))return respond(res,400,{error:'Invalid status'});
+ if(req.params.id===req.user.id)return respond(res,400,{error:'Cannot change your own status'});
+ const target=await query('SELECT role FROM users WHERE id=$1',[req.params.id]);if(!target.rowCount)return respond(res,404,{error:'Employee not found'});
+ if(target.rows[0].role==='SUPERADMIN'&&req.user.role!=='SUPERADMIN')return respond(res,403,{error:'Only Super Admin can change this user'});
+ const {rows}=await query('UPDATE users SET status=$1,updated_at=now() WHERE id=$2 RETURNING id,full_name,status',[status,req.params.id]);await audit(req.user.id,'CHANGE_USER_STATUS','users',req.params.id,{status});res.json({user:rows[0]});
+}));
+app.patch(`${api}/management/employees/:id/role`,permissions('SUPERADMIN'),route(async(req,res)=>{
+ const role=str(req.body.role,20).toUpperCase();if(!['EMPLOYEE',...managementRoles].includes(role))return respond(res,400,{error:'Invalid role'});
+ if(req.params.id===req.user.id)return respond(res,400,{error:'Cannot change your own role'});
+ const {rows}=await query('UPDATE users SET role=$1,updated_at=now() WHERE id=$2 RETURNING id,full_name,role',[role,req.params.id]);if(!rows.length)return respond(res,404,{error:'Employee not found'});
+ await audit(req.user.id,'CHANGE_USER_ROLE','users',req.params.id,{role});res.json({user:rows[0]});
+}));
+// OpenStreetMap/Photon geocoding: suggestions are approximate and OPTIONAL.
+// The app must confirm a manual GPS pin before saving any attendance site.
+// This endpoint is not a Google Cloud / billing integration.
+const placeSearchLimiter=rateLimit({windowMs:15*60*1000,limit:45,standardHeaders:'draft-7',legacyHeaders:false});
+app.get(`${api}/management/places/search`,placeSearchLimiter,route(async(req,res)=>{
+ const q=str(req.query.q,121),city=str(req.query.city,91);
+ if(q.length<3||q.length>120)return respond(res,400,{error:'Enter 3–120 characters'});
+ const hasFocus=req.query.near_lat!==undefined||req.query.near_lon!==undefined;
+ if(hasFocus&&(req.query.near_lat===undefined||req.query.near_lon===undefined))return respond(res,400,{error:'Both near_lat and near_lon are required'});
+ const focus=hasFocus?{latitude:req.query.near_lat,longitude:req.query.near_lon,radiusKm:30}:null;
+ // The selected city coordinates take priority. Without them, append city text as a hint.
+ const textQuery=focus||!city||q.toLowerCase().includes(city.toLowerCase())?q:`${q}, ${city}`;
+ const items=await searchPlaces(textQuery,{focus});
+ res.set('Cache-Control','private, no-store');res.json({items,provider:'OpenStreetMap / Photon',approximate:true});
+}));
+app.get(`${api}/management/sites`,route(async(req,res)=>{const {rows}=await query('SELECT * FROM sites ORDER BY created_at DESC LIMIT 500');res.json({items:rows});}));
+app.post(`${api}/management/sites`,route(async(req,res)=>{
+ const code=str(req.body.code,40).toUpperCase(),name=str(req.body.name,150),address=str(req.body.address,400),city=str(req.body.city,100);
+ const latitude=Number(req.body.latitude),longitude=Number(req.body.longitude),radius=Number(req.body.radius_m||200);
+ if(!code||!name||!address||!Number.isFinite(latitude)||Math.abs(latitude)>90||!Number.isFinite(longitude)||Math.abs(longitude)>180||!Number.isFinite(radius)||radius<25||radius>5000)return respond(res,400,{error:'Site code, name, address, valid GPS latitude/longitude and radius (25-5000m) are required'});
+ const id=rid();const {rows}=await query(`INSERT INTO sites(id,code,name,address,city,latitude,longitude,radius_m,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,[id,code,name,address,city,latitude,longitude,Math.round(radius),req.user.id]);
+ await audit(req.user.id,'CREATE_SITE','sites',id);res.status(201).json({site:rows[0]});
+}));
+// Site owners can adjust the radius without moving the verified site pin.
+app.patch(`${api}/management/sites/:id`,route(async(req,res)=>{
+ if(!uuid(req.params.id))return respond(res,400,{error:'Invalid site'});
+ const r=Number(req.body.radius_m);
+ if(!Number.isInteger(r)||r<25||r>5000)return respond(res,400,{error:'Radius must be an integer from 25 to 5000 metres'});
+ const {rows}=await query('UPDATE sites SET radius_m=$1 WHERE id=$2 RETURNING *',[r,req.params.id]);
+ if(!rows.length)return respond(res,404,{error:'Site not found'});
+ await audit(req.user.id,'CHANGE_SITE_RADIUS','sites',req.params.id,{radius_m:r});
+ res.json({site:rows[0]});
+}));
+app.post(`${api}/management/sites/:id/assign`,route(async(req,res)=>{
+ if(!uuid(req.params.id)||!uuid(req.body.employee_id))return respond(res,400,{error:'Invalid site/employee ID'});
+ const user=await query('SELECT id FROM users WHERE id=$1 AND status=$2',[req.body.employee_id,'ACTIVE']);
+ if(!user.rowCount)return respond(res,404,{error:'Active employee not found'});
+ const {rowCount}=await query(`INSERT INTO employee_sites(user_id,site_id,assigned_by) VALUES($1,$2,$3) ON CONFLICT(user_id,site_id) DO NOTHING`,[req.body.employee_id,req.params.id,req.user.id]);
+ await audit(req.user.id,'ASSIGN_SITE','employee_sites',req.params.id,{employee_id:req.body.employee_id});res.json({ok:true,created:rowCount>0});
+}));
+app.get(`${api}/management/projects`,route(async(req,res)=>{const {rows}=await query('SELECT p.*,s.name site_name FROM projects p LEFT JOIN sites s ON s.id=p.site_id ORDER BY p.created_at DESC');res.json({items:rows});}));
+app.post(`${api}/management/projects`,route(async(req,res)=>{
+ const name=str(req.body.name,150),code=str(req.body.code,40).toUpperCase(),description=str(req.body.description,800),siteId=req.body.site_id||null;
+ if(!name||!code||(siteId&&!uuid(siteId)))return respond(res,400,{error:'Project name and code are required'});
+ const id=rid(),{rows}=await query('INSERT INTO projects(id,name,code,description,site_id,created_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[id,name,code,description,siteId,req.user.id]);await audit(req.user.id,'CREATE_PROJECT','projects',id);res.status(201).json({project:rows[0]});
+}));
+app.get(`${api}/management/project-members`,route(async(req,res)=>{
+ const {rows}=await query(`SELECT pe.project_id,pe.user_id,pe.created_at,u.full_name,u.employee_code,u.status FROM project_employees pe JOIN users u ON u.id=pe.user_id ORDER BY pe.created_at DESC LIMIT 2500`);
+ res.json({items:rows});
+}));
+app.post(`${api}/management/projects/:id/assign`,route(async(req,res)=>{
+ if(!uuid(req.params.id)||!uuid(req.body.employee_id))return respond(res,400,{error:'Select a valid project and employee'});
+ const client=await pool.connect();
+ try{
+   await client.query('BEGIN');
+   const project=await client.query('SELECT id,site_id FROM projects WHERE id=$1 AND active=true',[req.params.id]);
+   if(!project.rowCount){await client.query('ROLLBACK');return respond(res,404,{error:'Active project not found'});}
+   const employee=await client.query("SELECT id FROM users WHERE id=$1 AND status='ACTIVE'",[req.body.employee_id]);
+   if(!employee.rowCount){await client.query('ROLLBACK');return respond(res,400,{error:'Employee must be active'});}
+   const assigned=await client.query(`INSERT INTO project_employees(project_id,user_id,assigned_by) VALUES($1,$2,$3) ON CONFLICT(project_id,user_id) DO NOTHING`,[req.params.id,req.body.employee_id,req.user.id]);
+   // If the project has a site, ensure the employee can also see/select it for attendance.
+   if(project.rows[0].site_id){
+     await client.query(`INSERT INTO employee_sites(user_id,site_id,assigned_by) VALUES($1,$2,$3) ON CONFLICT(user_id,site_id) DO NOTHING`,[req.body.employee_id,project.rows[0].site_id,req.user.id]);
+   }
+   await client.query(`INSERT INTO audit_logs(id,actor_id,action,entity,entity_id,details) VALUES($1,$2,$3,$4,$5,$6)`,[rid(),req.user.id,'ASSIGN_PROJECT','project_employees',req.params.id,JSON.stringify({employee_id:req.body.employee_id})]);
+   await client.query('COMMIT');res.json({ok:true,created:assigned.rowCount>0});
+ }catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}
+}));
+app.get(`${api}/management/tasks`,route(async(req,res)=>{
+ const projectId=req.query.project_id;
+ if(projectId && !uuid(projectId))return respond(res,400,{error:'Invalid project filter'});
+ const {rows}=await query(`SELECT t.*,u.full_name employee_name,s.name site_name,p.name project_name FROM tasks t JOIN users u ON u.id=t.assigned_to LEFT JOIN sites s ON s.id=t.site_id LEFT JOIN projects p ON p.id=t.project_id WHERE ($1::uuid IS NULL OR t.project_id=$1) ORDER BY t.created_at DESC LIMIT 500`,[projectId||null]);res.json({items:rows});
+}));
+app.post(`${api}/management/tasks`,route(async(req,res)=>{
+ const title=str(req.body.title,200),description=str(req.body.description,1500),assignedTo=req.body.assigned_to,projectId=req.body.project_id;
+ const priority=str(req.body.priority||'MEDIUM',20).toUpperCase(),due=dateOnly(req.body.due_date);
+ if(!title||!uuid(assignedTo)||!uuid(projectId)||!['LOW','MEDIUM','HIGH'].includes(priority))return respond(res,400,{error:'Project, task title and assigned employee are required'});
+ const {rows:projectRows}=await query('SELECT id,site_id FROM projects WHERE id=$1 AND active=true',[projectId]);
+ if(!projectRows.length)return respond(res,400,{error:'Choose an active project'});
+ const project=projectRows[0],siteId=project.site_id||null;
+ const member=await query(`SELECT 1 FROM project_employees pe JOIN users u ON u.id=pe.user_id WHERE pe.project_id=$1 AND pe.user_id=$2 AND u.status='ACTIVE'`,[projectId,assignedTo]);
+ if(!member.rowCount)return respond(res,400,{error:'Assign the employee to this project before creating a task'});
+ const id=rid(),{rows}=await query(`INSERT INTO tasks(id,title,description,assigned_to,assigned_by,site_id,project_id,priority,due_date) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,[id,title,description,assignedTo,req.user.id,siteId,projectId,priority,due]);
+ await audit(req.user.id,'ASSIGN_TASK','tasks',id);res.status(201).json({task:rows[0]});
+}));
+app.get(`${api}/management/attendance`,route(async(req,res)=>{const {rows}=await query(`SELECT a.*,u.full_name employee_name,u.employee_code,s.name site_name FROM attendance a JOIN users u ON u.id=a.employee_id LEFT JOIN sites s ON s.id=a.site_id ORDER BY a.check_in_at DESC LIMIT 150`);res.json({items:rows});}));
+app.patch(`${api}/management/attendance/:id/review`,route(async(req,res)=>{
+ if(!uuid(req.params.id))return respond(res,400,{error:'Invalid attendance ID'});
+ const status=str(req.body.review_status,20).toUpperCase();
+ if(!['APPROVED','REJECTED'].includes(status))return respond(res,400,{error:'Review must be APPROVED or REJECTED'});
+ const {rows}=await query(`UPDATE attendance SET review_status=$1,reviewed_by=$2,reviewed_at=now()
+ WHERE id=$3 AND review_status='PENDING' RETURNING *`,[status,req.user.id,req.params.id]);
+ if(!rows.length)return respond(res,409,{error:'Attendance not found or already reviewed'});
+ await audit(req.user.id,'REVIEW_OFFSITE_ATTENDANCE','attendance',req.params.id,{review_status:status});
+ res.json({attendance:rows[0]});
+}));
+app.use((req,res)=>res.status(404).json({error:'Route not found'}));
+app.use((err,req,res,_next)=>{
+ if(err.code==='23505')return respond(res,409,{error:'This employee code, email, site code, project code or attendance record already exists'});
+ if(err.code==='23503')return respond(res,400,{error:'Referenced employee, site or project not found'});
+ if(err.code==='22P02')return respond(res,400,{error:'Invalid identifier supplied'});
+ console.error('API error:',err.message);
+ respond(res,err.status||500,{error:err.status?err.message:'Request failed. Check backend logs.'});
+});
+const server=app.listen(port,'0.0.0.0',()=>console.log(`Thetavega Site Visit API: http://localhost:${port}/api/v1/health`));
+export {app,server};
