@@ -12,6 +12,7 @@ import {classifyAttendance} from './attendance-policy.js';
 import {searchPlaces} from './places.js';
 import {reportRange,attendanceRows,attendanceWorkbook} from './attendance-report.js';
 import {assignTaskToActiveEmployee} from './task-assignment.js';
+import {sendTaskPush,isExpoPushToken,sendSelfTestPush} from './task-notifications.js';
 
 const app=express();
 // Render proxies HTTPS to the application; required for accurate IP rate limiting.
@@ -103,6 +104,52 @@ app.use(api,auth,route(async(req,res,next)=>{
  req.user=rows[0];next();
 }));
 app.get(`${api}/auth/me`,(req,res)=>res.json({user:publicUser(req.user)}));
+// Notification inbox is private to the authenticated account.
+app.get(`${api}/me/notifications`,route(async(req,res)=>{
+ const [items,count]=await Promise.all([
+  query(`SELECT id,kind,task_id,title,body,created_at,read_at
+         FROM user_notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 50`,[req.user.id]),
+  query('SELECT count(*)::int AS unread_count FROM user_notifications WHERE user_id=$1 AND read_at IS NULL',[req.user.id])
+ ]);
+ res.set('Cache-Control','no-store');res.json({items:items.rows,unread_count:count.rows[0].unread_count});
+}));
+app.patch(`${api}/me/notifications/:id/read`,route(async(req,res)=>{
+ if(!uuid(req.params.id))return respond(res,400,{error:'Invalid notification ID'});
+ const {rows}=await query('UPDATE user_notifications SET read_at=COALESCE(read_at,NOW()) WHERE id=$1 AND user_id=$2 RETURNING id,read_at',[req.params.id,req.user.id]);
+ if(!rows.length)return respond(res,404,{error:'Notification not found'});
+ res.json({notification:rows[0]});
+}));
+app.post(`${api}/me/notifications/read-all`,route(async(req,res)=>{
+ const result=await query('UPDATE user_notifications SET read_at=NOW() WHERE user_id=$1 AND read_at IS NULL',[req.user.id]);
+ res.json({ok:true,count:result.rowCount});
+}));
+// Device token belongs to whoever is signed in now; no caller can register for another user.
+app.get(`${api}/me/push-status`,route(async(req,res)=>{
+ const {rows}=await query('SELECT COUNT(*)::int AS device_count FROM user_push_tokens WHERE user_id=$1',[req.user.id]);
+ res.set('Cache-Control','no-store');
+ res.json({device_count:rows[0].device_count,registered:rows[0].device_count>0});
+}));
+// Self-test is scoped to the current user, at most three attempts per 15 minutes.
+const pushTestLimiter=rateLimit({windowMs:15*60*1000,limit:3,standardHeaders:'draft-7',legacyHeaders:false});
+app.post(`${api}/me/push-test`,pushTestLimiter,route(async(req,res)=>{
+ const result=await sendSelfTestPush(req.user.id);
+ res.json({ok:true,...result,note:'Accepted by Expo does not guarantee delivery to the phone.'});
+}));
+app.post(`${api}/me/push-tokens`,route(async(req,res)=>{
+ const token=str(req.body?.token,300),platform=str(req.body?.platform,20).toLowerCase();
+ if(!isExpoPushToken(token)||!['android','ios'].includes(platform))return respond(res,400,{error:'Valid Expo push token and platform required'});
+ await query(`INSERT INTO user_push_tokens(token,user_id,platform) VALUES($1,$2,$3)
+   ON CONFLICT(token) DO UPDATE SET user_id=EXCLUDED.user_id,platform=EXCLUDED.platform,updated_at=NOW()`,[token,req.user.id,platform]);
+ res.json({ok:true});
+}));
+app.delete(`${api}/me/push-tokens`,route(async(req,res)=>{
+ const token=str(req.body?.token,300);
+ if(!isExpoPushToken(token))return respond(res,400,{error:'Valid Expo push token required'});
+ await query('DELETE FROM user_push_tokens WHERE token=$1 AND user_id=$2',[token,req.user.id]);
+ res.json({ok:true});
+}));
+
+
 app.get(`${api}/sites`,route(async(_req,res)=>{
  const {rows}=await query('SELECT * FROM sites WHERE active=true ORDER BY name');res.json({items:rows});
 }));
@@ -271,6 +318,12 @@ app.post(`${api}/management/tasks`,route(async(req,res)=>{
  if(!title||!uuid(assignedTo)||!uuid(projectId)||!['LOW','MEDIUM','HIGH'].includes(priority))return respond(res,400,{error:'Select an active employee, project and task title'});
  if(req.body.due_date && !due)return respond(res,400,{error:'Due date must be YYYY-MM-DD'});
  const result=await assignTaskToActiveEmployee({pool,projectId,employeeId:assignedTo,managerId:req.user.id,title,description,priority,dueDate:due,newId:rid});
+ // Task is committed. Send to registered devices before returning success.
+ // Failed push delivery must never undo successful task assignment.
+ try {
+  const push=await sendTaskPush({userId:assignedTo,title,taskId:result.task.id});
+  if(!push.registered_devices)console.info('Task notification saved; employee has no registered push device.');
+ }catch(e){console.warn('Task saved but Expo push attempt failed:',e.message);}
  res.status(201).json(result);
 }));
 // Authorized management can open an employee's complete recent task history.
